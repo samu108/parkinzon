@@ -6,7 +6,8 @@ Parkinson-egérszűrő
 
 Kiszűri a kéz remegését (tremor) az egérmozgásból, a szándékos mozgást viszont
 átengedi. Windowson külső csomag nélkül fut, Linuxon az 'evdev' csomag kell hozzá
-(sudo apt install python3-evdev), és root jog (sudo).
+(sudo apt install python3-evdev) és root jog (sudo), macOS-en a pyobjc-framework-Quartz
+csomag (pip3 install pyobjc-framework-Quartz) és egyszeri engedély a Rendszerbeállításokban.
 
 Működés röviden
 ---------------
@@ -25,14 +26,16 @@ a kurzor nem fut át a célon), és a megtisztított pozícióba teszi a kurzort
 Gyorsbillentyűk (futás közben)
 ------------------------------
   Ctrl+Alt+F    szűrő be/ki (Windowson magas hang = be, mély = ki; Linuxon értesítés)
-  Ctrl+Alt+Fel  erősebb szűrés (stabilabb, kicsit lassabb kurzor)   [Linuxon: Ctrl+Alt+E]
-  Ctrl+Alt+Le   gyengébb szűrés (gyorsabb kurzor, kevesebb simítás) [Linuxon: Ctrl+Alt+G]
+  Ctrl+Alt+Fel  erősebb szűrés (stabilabb, kicsit lassabb kurzor)   [Linuxon/Macen: Ctrl+Alt(Option)+E]
+  Ctrl+Alt+Le   gyengébb szűrés (gyorsabb kurzor, kevesebb simítás) [Linuxon/Macen: Ctrl+Alt(Option)+G]
   Ctrl+Alt+Q    kilépés
 
 Használat
 ---------
   python parkinson_eger_szuro.py                  indítás (mentett beállítással)
   Linuxon:  sudo python3 parkinson_eger_szuro.py  (root kell az egér átvételéhez)
+  macOS-en: python3 parkinson_eger_szuro.py       (előtte: Rendszerbeállítások -> Adatvédelem és
+            biztonság -> Kisegítő lehetőségek + Bevitel figyelése: engedélyezd a Terminált)
   python parkinson_eger_szuro.py --kalibralas     a saját remegés megmérése, majd
                                                   automatikus beállítás
   python parkinson_eger_szuro.py --erosseg eros   enyhe | kozepes | eros
@@ -48,6 +51,7 @@ Megjegyzés: ez egy segédeszköz, nem orvosi eszköz, a kezelést nem helyettes
 from __future__ import annotations
 
 import argparse
+import glob
 import json
 import math
 import os
@@ -60,6 +64,7 @@ from dataclasses import asdict, dataclass, fields
 APP_NAME = "ParkinsonEgerSzuro"
 IS_WIN = sys.platform == "win32"
 IS_LINUX = sys.platform.startswith("linux")
+IS_MAC = sys.platform == "darwin"
 
 TICK_HZ = 250.0                  # a szűrő fix mintavételi frekvenciája
 TICK = 1.0 / TICK_HZ
@@ -835,7 +840,10 @@ def _import_evdev():
 def _find_devices(evdev, paths=None):
     ec = evdev.ecodes
     mice, keyboards, denied = [], [], 0
-    for path in (paths or evdev.list_devices()):
+    # Közvetlenül a /dev/input-ot nézzük, mert az evdev.list_devices() egyes verziói
+    # kihagyják az olvashatatlan eszközöket, így a jogosultsági hiba rejtve maradna.
+    candidates = paths or sorted(glob.glob("/dev/input/event*")) or evdev.list_devices()
+    for path in candidates:
         try:
             dev = evdev.InputDevice(path)
         except PermissionError:
@@ -924,7 +932,7 @@ class LinuxMouseApp:
         ec = evdev.ecodes
         mice, keyboards, denied = _find_devices(evdev, self.paths)
         if not mice:
-            if denied:
+            if denied or os.geteuid() != 0:
                 print("Nincs jogosultság az egér eszközökhöz. Indítsd így:\n"
                       f"  sudo python3 {os.path.basename(sys.argv[0])}\n"
                       "(VS Code futtatógombjával nem megy, mert az nem root.)")
@@ -1024,7 +1032,7 @@ def calibrate_linux(cfg: Config, paths=None, seconds: float = 12.0) -> None:
     ec = evdev.ecodes
     mice, _, denied = _find_devices(evdev, paths)
     if not mice:
-        print("Nem érhető el egér" + (" (sudo-val indítsd)." if denied else "."))
+        print("Nem érhető el egér" + (" - sudo-val indítsd." if (denied or os.geteuid() != 0) else "."))
         return
     print("\nKALIBRÁLÁS - a saját remegés megmérése")
     print("Fogja meg az egeret úgy, ahogy szokta, és tartsa NYUGODTAN a kezét.")
@@ -1079,6 +1087,296 @@ def calibrate_linux(cfg: Config, paths=None, seconds: float = 12.0) -> None:
 
 
 # ---------------------------------------------------------------------------
+#  macOS-specifikus rész (Quartz eseménycsapda)
+# ---------------------------------------------------------------------------
+
+MAC_MAGIC = 0x50415244          # a saját, szintetikus eseményeink jelölése
+
+
+def _import_quartz():
+    try:
+        import Quartz
+        return Quartz
+    except ImportError:
+        print("Hiányzik a 'pyobjc-framework-Quartz' csomag. Telepítés a Terminálban:\n"
+              "  pip3 install pyobjc-framework-Quartz")
+        return None
+
+
+def _qc(Q, name, default):
+    return getattr(Q, name, default)
+
+
+def _mac_cursor(Q):
+    p = Q.CGEventGetLocation(Q.CGEventCreate(None))
+    return p.x, p.y
+
+
+def _mac_notify(cfg: Config, text: str, sound: str = "Tink") -> None:
+    print(text, flush=True)
+    if not cfg.hang:
+        return
+    try:
+        subprocess.Popen(["afplay", f"/System/Library/Sounds/{sound}.aiff"],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        safe = text.replace('"', "'").replace("\\", "")
+        subprocess.Popen(["osascript", "-e",
+                          f'display notification "{safe}" with title "Parkinson-egérszűrő"'],
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception:
+        pass
+
+
+def _mac_permission_help() -> None:
+    print("Az egér elfogásához a macOS engedélye kell. Egyszeri beállítás:\n"
+          "  1. Rendszerbeállítások -> Adatvédelem és biztonság -> Kisegítő lehetőségek\n"
+          "     -> kapcsold be a Terminált (ha onnan indítod; VS Code-ból indítva a VS Code-ot).\n"
+          "  2. Ugyanitt a 'Bevitel figyelése' (Input Monitoring) alatt is kapcsold be.\n"
+          "  3. Zárd be és nyisd meg újra a Terminált, majd indítsd újra a programot.")
+
+
+class MacMouseApp:
+    # ANSI billentyűkódok: F, E, G, Q
+    KEY_F, KEY_E, KEY_G, KEY_Q = 3, 14, 5, 12
+
+    def __init__(self, cfg: Config):
+        self.cfg = cfg
+        self.filter = TremorFilter(cfg)
+        self.enabled = True
+        self.running = True
+        self.Q = None
+        self.tap = None
+        self.raw_x = self.raw_y = 0.0
+        self.set_x = self.set_y = 0
+        self.buttons = []          # lenyomott gombok sorrendben: 'L', 'R', 'O'
+        self.bad = 0
+        self.resyncs = []
+        self._errors = 0
+
+    # -- segédek -------------------------------------------------------------
+    def _bounds(self):
+        Q = self.Q
+        x0 = y0 = 0.0
+        x1 = y1 = 0.0
+        try:
+            res = Q.CGGetActiveDisplayList(16, None, None)
+            ids = res[1]
+            rects = [Q.CGDisplayBounds(i) for i in ids]
+            x0 = min(r.origin.x for r in rects)
+            y0 = min(r.origin.y for r in rects)
+            x1 = max(r.origin.x + r.size.width for r in rects) - 1
+            y1 = max(r.origin.y + r.size.height for r in rects) - 1
+        except Exception:
+            r = Q.CGDisplayBounds(Q.CGMainDisplayID())
+            x0, y0 = r.origin.x, r.origin.y
+            x1, y1 = x0 + r.size.width - 1, y0 + r.size.height - 1
+        self.vx0, self.vy0, self.vx1, self.vy1 = x0, y0, x1, y1
+
+    def _sync(self):
+        x, y = _mac_cursor(self.Q)
+        self.raw_x, self.raw_y = x, y
+        self.set_x, self.set_y = int(round(x)), int(round(y))
+        self.filter.reset(x, y)
+        self.bad = 0
+
+    def _say(self, text, sound="Tink"):
+        _mac_notify(self.cfg, text, sound)
+
+    # -- eseménycsapda -----------------------------------------------------
+    def _callback(self, proxy, etype, event, refcon):
+        Q = self.Q
+        try:
+            if etype in (0xFFFFFFFE, 0xFFFFFFFF, -2, -1):       # a rendszer letiltotta a csapdát
+                Q.CGEventTapEnable(self.tap, True)
+                return event
+            if etype in (5, 6, 7, 27):                          # egér mozgás / húzás
+                if Q.CGEventGetIntegerValueField(event, _qc(Q, "kCGEventSourceUserData", 42)) == MAC_MAGIC:
+                    return event                                # a saját eseményünk, átengedjük
+                if not self.enabled:
+                    return event
+                dx = Q.CGEventGetDoubleValueField(event, _qc(Q, "kCGMouseEventDeltaX", 4))
+                dy = Q.CGEventGetDoubleValueField(event, _qc(Q, "kCGMouseEventDeltaY", 5))
+                self.raw_x = min(self.vx1, max(self.vx0, self.raw_x + dx))
+                self.raw_y = min(self.vy1, max(self.vy0, self.raw_y + dy))
+                return None                                     # az eredeti remegős mozgást eldobjuk
+            if etype in (1, 3, 25):
+                self.buttons.append({1: "L", 3: "R", 25: "O"}[etype])
+            elif etype in (2, 4, 26):
+                b = {2: "L", 4: "R", 26: "O"}[etype]
+                if b in self.buttons:
+                    self.buttons.remove(b)
+            elif etype == 10:                                   # billentyű lenyomás
+                flags = Q.CGEventGetFlags(event)
+                ctrl = _qc(Q, "kCGEventFlagMaskControl", 0x40000)
+                alt = _qc(Q, "kCGEventFlagMaskAlternate", 0x80000)
+                cmd = _qc(Q, "kCGEventFlagMaskCommand", 0x100000)
+                if (flags & ctrl) and (flags & alt) and not (flags & cmd):
+                    key = Q.CGEventGetIntegerValueField(event, _qc(Q, "kCGKeyboardEventKeycode", 9))
+                    if key in (self.KEY_F, self.KEY_E, self.KEY_G, self.KEY_Q):
+                        rep = Q.CGEventGetIntegerValueField(event, _qc(Q, "kCGKeyboardEventAutorepeat", 8))
+                        if not rep:
+                            self._hotkey(key)
+                        return None                             # ne gépelődjön be (pl. Option+F = ƒ)
+        except Exception:
+            self._errors += 1
+            if self._errors > 20:                               # biztonsági kapcsoló
+                self.enabled = False
+        return event
+
+    def _hotkey(self, key):
+        if key == self.KEY_F:
+            self.enabled = not self.enabled
+            if self.enabled:
+                self._sync()
+            self._say("Szűrő: " + ("BE" if self.enabled else "KI"), "Glass" if self.enabled else "Basso")
+        elif key in (self.KEY_E, self.KEY_G):
+            f = 0.9 if key == self.KEY_E else 1.1
+            self.cfg.fp = round(min(FP_MAX, max(FP_MIN, self.cfg.fp * f)), 2)
+            self.filter.fp = self.cfg.fp
+            at = 20 * math.log10(filter_gain(5.0, self.cfg.fp))
+            self._say(f"Sarokfrekvencia: {self.cfg.fp:.2f} Hz (5 Hz-es remegés: {at:.0f} dB)")
+        elif key == self.KEY_Q:
+            self.running = False
+
+    # -- szintetikus mozgás --------------------------------------------------
+    def _post(self, nx, ny):
+        Q = self.Q
+        if "L" in self.buttons:
+            etype, btn = 6, 0
+        elif "R" in self.buttons:
+            etype, btn = 7, 1
+        elif "O" in self.buttons:
+            etype, btn = 27, 2
+        else:
+            etype, btn = 5, 0
+        ev = Q.CGEventCreateMouseEvent(None, etype, (nx, ny), btn)
+        Q.CGEventSetIntegerValueField(ev, _qc(Q, "kCGEventSourceUserData", 42), MAC_MAGIC)
+        Q.CGEventSetIntegerValueField(ev, _qc(Q, "kCGMouseEventDeltaX", 4), int(nx - self.set_x))
+        Q.CGEventSetIntegerValueField(ev, _qc(Q, "kCGMouseEventDeltaY", 5), int(ny - self.set_y))
+        Q.CGEventPost(_qc(Q, "kCGHIDEventTap", 0), ev)
+        self.set_x, self.set_y = nx, ny
+
+    def _resync(self, now):
+        self._sync()
+        self.resyncs = [t for t in self.resyncs if now - t < 5.0] + [now]
+        if len(self.resyncs) >= 6:
+            # A kurzor nem követi, amit küldünk: ez a módszer ezen a gépen nem működik.
+            # Inkább kikapcsolunk, hogy az egér használható maradjon.
+            self.enabled = False
+            self._say("A szűrő automatikusan kikapcsolt: a rendszer nem követi a szűrt mozgást. "
+                      "Az egér normálisan működik tovább.", "Basso")
+
+    def _step(self, dt, now):
+        if not self.enabled:
+            return
+        cx, cy = _mac_cursor(self.Q)
+        mism = max(abs(cx - self.set_x), abs(cy - self.set_y))
+        if mism > 60:
+            self._resync(now)           # valaki más mozgatta a kurzort
+            return
+        if mism > 4 + 3.0 * self.filter.speed * TICK:
+            self.bad += 1
+            if self.bad > 15:
+                self._resync(now)
+                return
+        else:
+            self.bad = 0
+        fx, fy = self.filter.update(self.raw_x, self.raw_y, dt)
+        h = self.cfg.holtsav_px
+        nx = self.set_x if abs(fx - self.set_x) <= h else int(round(fx))
+        ny = self.set_y if abs(fy - self.set_y) <= h else int(round(fy))
+        if nx != self.set_x or ny != self.set_y:
+            self._post(nx, ny)
+
+    # -- fő ciklus ---------------------------------------------------------
+    def run(self) -> int:
+        Q = _import_quartz()
+        if Q is None:
+            return 1
+        self.Q = Q
+        self._bounds()
+        self._sync()
+        mask = 0
+        for t in (1, 2, 3, 4, 5, 6, 7, 10, 25, 26, 27):
+            mask |= Q.CGEventMaskBit(t)
+        self.tap = Q.CGEventTapCreate(_qc(Q, "kCGHIDEventTap", 0), _qc(Q, "kCGHeadInsertEventTap", 0),
+                                      _qc(Q, "kCGEventTapOptionDefault", 0), mask, self._callback, None)
+        if self.tap is None:
+            _mac_permission_help()
+            return 1
+        src = Q.CFMachPortCreateRunLoopSource(None, self.tap, 0)
+        loop = Q.CFRunLoopGetCurrent()
+        Q.CFRunLoopAddSource(loop, src, Q.kCFRunLoopCommonModes)
+        Q.CGEventTapEnable(self.tap, True)
+        try:
+            print("Remegésszűrő fut.")
+            print(f"  Sarokfrekvencia: {self.cfg.fp:.2f} Hz "
+                  f"(5 Hz-es remegés csillapítása: {20 * math.log10(filter_gain(5.0, self.cfg.fp)):.0f} dB)")
+            print("  Ctrl+Option+F: be/ki | Ctrl+Option+E / G: erősebb / gyengébb | "
+                  "Ctrl+Option+Q vagy Ctrl+C: kilépés")
+            print("  (A szűrés a trackpadre is vonatkozik.)", flush=True)
+            _mac_notify(self.cfg, "Remegésszűrő bekapcsolva", "Glass")
+            nxt = last = time.perf_counter()
+            while self.running:
+                now = time.perf_counter()
+                Q.CFRunLoopRunInMode(Q.kCFRunLoopDefaultMode, max(0.0005, nxt - now), False)
+                now = time.perf_counter()
+                if now >= nxt:
+                    self._step(now - last, now)
+                    last = now
+                    nxt += TICK
+                    if nxt < now - 0.05:
+                        nxt = now + TICK
+            return 0
+        finally:
+            try:
+                Q.CGEventTapEnable(self.tap, False)
+                Q.CFRunLoopRemoveSource(loop, src, Q.kCFRunLoopCommonModes)
+                Q.CFMachPortInvalidate(self.tap)
+            except Exception:
+                pass
+            save_config(self.cfg)
+            print("Leállítva, az egér újra normálisan működik.")
+
+
+def calibrate_mac(cfg: Config, seconds: float = 12.0) -> None:
+    Q = _import_quartz()
+    if Q is None:
+        return
+    print("\nKALIBRÁLÁS - a saját remegés megmérése")
+    print("Fogja meg az egeret úgy, ahogy szokta, és tartsa NYUGODTAN a kezét.")
+    print(f"A mérés {seconds:.0f} másodpercig tart.")
+    for i in (3, 2, 1):
+        print(f"  indul: {i}", flush=True)
+        time.sleep(1)
+    print("  MÉRÉS... (tartsa nyugodtan az egeret)", flush=True)
+    ts, xs, ys = [], [], []
+    t0 = nxt = time.perf_counter()
+    while time.perf_counter() - t0 < seconds:
+        x, y = _mac_cursor(Q)
+        ts.append(time.perf_counter())
+        xs.append(x)
+        ys.append(y)
+        nxt += 0.005
+        time.sleep(max(0.0, nxt - time.perf_counter()))
+    print("  Kiértékelés...", flush=True)
+    res = analyze_tremor(ts, xs, ys)
+    if res.get("talalt"):
+        f, a = res["frekvencia"], res["amplitudo_px"]
+        fp = recommend_fp(f, a)
+        cfg.fp = fp
+        cfg.mert_tremor_hz = f
+        save_config(cfg)
+        print(f"\n  Mért remegés: {f:.1f} Hz, kb. {a:.1f} pont kitérés.")
+        print(f"  Beállított sarokfrekvencia: {fp:.2f} Hz "
+              f"(a remegés ~{20 * math.log10(filter_gain(f, fp)):.0f} dB-lel gyengül). Elmentve.")
+    else:
+        print("\n  Nem találtam határozott remegést ebben a mérésben.")
+        print("  A jelenlegi beállítás megmarad. Próbáld újra, és tartsd nyugodtan a kezed.")
+
+
+
+# ---------------------------------------------------------------------------
 #  Belépési pont
 # ---------------------------------------------------------------------------
 
@@ -1108,8 +1406,8 @@ def main(argv=None) -> int:
             print("Nincs mentett beállítás.")
         return 0
 
-    if not (IS_WIN or IS_LINUX):
-        print("Ez a program Windowson és Linuxon működik. "
+    if not (IS_WIN or IS_LINUX or IS_MAC):
+        print("Ez a program Windowson, Linuxon és macOS-en működik. "
               "A --teszt kapcsoló bármely rendszeren futtatható.")
         return 2
 
@@ -1133,6 +1431,12 @@ def main(argv=None) -> int:
                 if input("\nElindítsam most a szűrőt? [I/n] ").strip().lower() in ("n", "nem"):
                     return 0
             return LinuxMouseApp(cfg, args.eszkoz, args.skala).run()
+        if IS_MAC:
+            if args.kalibralas:
+                calibrate_mac(cfg)
+                if input("\nElindítsam most a szűrőt? [I/n] ").strip().lower() in ("n", "nem"):
+                    return 0
+            return MacMouseApp(cfg).run()
         if args.kalibralas:
             calibrate(cfg)
             if input("\nElindítsam most a szűrőt? [I/n] ").strip().lower() in ("n", "nem"):
